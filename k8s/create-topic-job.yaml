@@ -1,0 +1,57 @@
+# Job Kubernetes que cria o tópico transactions.processed via kafka-topics.sh com autenticação IAM.
+# Pré-requisitos:
+#   - Cluster EKS (dryrun-infra-eks) com namespace "dryrun" e service account "processor"
+#     (IRSA com permissão kafka-cluster:* de admin no cluster MSK — ver README).
+#   - Substituir ${BOOTSTRAP_BROKERS_SASL_IAM} pelo output "bootstrap_brokers_sasl_iam" do Terraform:
+#       BROKERS=$(terraform -chdir=terraform output -raw bootstrap_brokers_sasl_iam)
+#       sed "s|\${BOOTSTRAP_BROKERS_SASL_IAM}|$BROKERS|" k8s/create-topic-job.yaml | kubectl apply -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-topic-transactions-processed
+  namespace: dryrun
+  labels:
+    app.kubernetes.io/part-of: dryrun
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: dryrun
+    spec:
+      serviceAccountName: processor
+      restartPolicy: Never
+      containers:
+        - name: kafka-topics
+          # Imagem oficial do Kafka com kafka-topics.sh; a lib aws-msk-iam-auth
+          # (necessária para SASL/IAM) é baixada em runtime e adicionada ao CLASSPATH.
+          image: apache/kafka:3.6.2
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              JAR_URL=https://github.com/aws/aws-msk-iam-auth/releases/download/v2.2.0/aws-msk-iam-auth-2.2.0-all.jar
+              curl -sSL -o /tmp/aws-msk-iam-auth-all.jar "$JAR_URL" \
+                || wget -q -O /tmp/aws-msk-iam-auth-all.jar "$JAR_URL"
+              export CLASSPATH=/tmp/aws-msk-iam-auth-all.jar
+              cat > /tmp/client.properties <<EOF
+              security.protocol=SASL_SSL
+              sasl.mechanism=AWS_MSK_IAM
+              sasl.jaas.config=software.amazon.msk.auth.iam.IAMLoginModule required;
+              sasl.client.callback.handler.class=software.amazon.msk.auth.iam.IAMClientCallbackHandler
+              EOF
+              /opt/kafka/bin/kafka-topics.sh \
+                --bootstrap-server "${BOOTSTRAP_BROKERS_SASL_IAM}" \
+                --command-config /tmp/client.properties \
+                --create --if-not-exists \
+                --topic transactions.processed \
+                --partitions 6 \
+                --replication-factor 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
